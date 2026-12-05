@@ -6,7 +6,7 @@ from PIL import Image,ImageDraw,ImageFont
 app=Flask(__name__)
 root=Path('/tmp/charts'); root.mkdir(exist_ok=True)
 workers={}; lock=threading.Lock()
-HTML='''<!doctype html><html lang="tr"><meta name="viewport" content="width=device-width, initial-scale=1"><meta charset="utf-8"><title>BTCTürk Live Chart</title><style>body{background:#101820;color:white;font:17px system-ui;margin:20px}select,button{padding:12px;margin:8px 0;font-size:17px}video{width:100%;max-width:700px}p{color:#aab8c4}</style><h2>BTCTürk • Canlı 1H</h2><select id="coin"></select><button onclick="start()">Grafiği aç</button><video id="v" controls playsinline muted></video><button onclick="pip()">Küçük pencere</button><p id="s">Coin seçin.</p><script>const v=document.querySelector('#v'),s=document.querySelector('#s'),c=document.querySelector('#coin');fetch('/pairs').then(r=>r.json()).then(a=>{for(const x of a)c.add(new Option(x,x));c.value='BTCTRY'}).catch(()=>s.textContent='Pariteler alınamadı');async function start(){s.textContent='Akış hazırlanıyor…';const p=c.value;for(let i=0;i<30;i++){try{let r=await fetch('/stream/'+p+'/index.m3u8',{cache:'no-store'});if(r.ok){v.src=r.url;await v.play();s.textContent='Küçük pencere düğmesine basın.';return}}catch(e){}await new Promise(r=>setTimeout(r,2000))}s.textContent='Akış açılamadı. Tekrar deneyin.'}async function pip(){try{if(v.webkitSupportsPresentationMode&&v.webkitSupportsPresentationMode('picture-in-picture'))v.webkitSetPresentationMode('picture-in-picture');else if(v.requestPictureInPicture)await v.requestPictureInPicture();else throw Error()}catch(e){s.textContent='PiP desteklenmedi; video kontrollerinden deneyin.'}}</script></html>'''
+HTML='''<!doctype html><html lang="tr"><meta name="viewport" content="width=device-width, initial-scale=1"><meta charset="utf-8"><title>BTCTürk Live Chart</title><style>body{background:#101820;color:white;font:17px system-ui;margin:20px}select,button{padding:12px;margin:8px 0;font-size:17px}video{width:100%;max-width:700px}p{color:#aab8c4}</style><h2>BTCTürk • Canlı 1H V2</h2><select id="coin"></select><button onclick="start()">Grafiği aç</button><video id="v" controls playsinline muted></video><button onclick="pip()">Küçük pencere</button><p id="s">Coin seçin.</p><script>const v=document.querySelector('#v'),s=document.querySelector('#s'),c=document.querySelector('#coin');fetch('/pairs').then(r=>r.json()).then(a=>{for(const x of a)c.add(new Option(x,x));c.value='BTCTRY'}).catch(()=>s.textContent='Pariteler alınamadı');async function start(){s.textContent='Akış hazırlanıyor…';const p=c.value;for(let i=0;i<30;i++){try{let r=await fetch('/stream/'+p+'/index.m3u8',{cache:'no-store'});if(r.ok){v.src=r.url;await v.play();s.textContent='Küçük pencere düğmesine basın.';return}}catch(e){}await new Promise(r=>setTimeout(r,2000))}s.textContent='Akış açılamadı. Tekrar deneyin.'}async function pip(){try{if(v.webkitSupportsPresentationMode&&v.webkitSupportsPresentationMode('picture-in-picture'))v.webkitSetPresentationMode('picture-in-picture');else if(v.requestPictureInPicture)await v.requestPictureInPicture();else throw Error()}catch(e){s.textContent='PiP desteklenmedi; video kontrollerinden deneyin.'}}</script></html>'''
 @app.get('/')
 def index():return HTML
 @app.get('/pairs')
@@ -14,41 +14,74 @@ def pairs():
  r=requests.get('https://api.btcturk.com/api/v2/server/exchangeinfo',timeout=10);r.raise_for_status();return sorted(x['name'] for x in r.json()['data']['symbols'] if x['name'].endswith('TRY'))
 def candles(pair):
  now=int(time.time());r=requests.get('https://graph-api.btcturk.com/v1/klines/history',params={'symbol':pair,'resolution':'60','from':now-26*3600,'to':now},timeout=10);r.raise_for_status();d=r.json();return list(zip(d['t'],d['o'],d['h'],d['l'],d['c']))[-24:]
-def frame(pair,rows,price,stale):
- im=Image.new('RGB',(640,360),'#101820');d=ImageDraw.Draw(im);f=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',23);sm=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',15)
- d.text((16,10),pair+'  |  1H',font=f,fill='white');d.text((16,43),f'{price:.8g} TRY' if price else 'Veri bekleniyor',font=f,fill='white');d.text((470,15),'GECIKMELI' if stale else 'CANLI',font=sm,fill='#ef5350' if stale else '#26a69a')
+def fmt(p):
+ return f'{p:,.8f}'.rstrip('0').rstrip('.').replace(',', ' ').replace('.', ',')
+
+def frame(pair,rows,price,previous,updated,stale):
+ im=Image.new('RGB',(640,360),'#101820');d=ImageDraw.Draw(im)
+ f=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',32)
+ sm=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',17)
+ mid=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',20)
+ green='#43d9a3'; red='#ff6868'; col=green if previous is not None and price>previous else red if previous is not None and price<previous else 'white'
+ d.text((15,8),pair+' | 1H',font=mid,fill='white')
+ d.text((15,34),fmt(price)+' TL' if price is not None else 'Veri bekleniyor',font=f,fill=col)
+ d.text((455,8),'GECİKMELİ' if stale else 'CANLI',font=mid,fill=red if stale else green)
+ d.text((455,37),time.strftime('%H:%M:%S',time.gmtime(updated+10800)) if updated else '--:--:--',font=mid,fill='white')
  if rows:
-  lo=min(float(x[3]) for x in rows);hi=max(float(x[2]) for x in rows);span=max(hi-lo,abs(hi)*0.001,1e-12);y=lambda p:305-(float(p)-lo)/span*220
+  change=(price/float(rows[-1][1])-1)*100 if price is not None and float(rows[-1][1]) else 0
+  d.text((15,75),f'1H: {change:+.2f}%' if price is not None else '1H: --',font=mid,fill=green if change>=0 else red)
+  lo=min(float(x[3]) for x in rows);hi=max(float(x[2]) for x in rows);span=max(hi-lo,abs(hi)*.001,1e-12);y=lambda p:315-(float(p)-lo)/span*210
   for j in range(5):
-   yy=85+j*55;d.line((15,yy,520,yy),fill='#34404b');d.text((525,yy-8),f'{lo+(4-j)*span/4:.6g}',font=sm,fill='#b0bec5')
+   yy=105+j*52.5;d.line((15,yy,490,yy),fill='#34404b');d.text((495,yy-8),fmt(lo+(4-j)*span/4),font=sm,fill='#b0bec5')
   for i,(t,o,h,l,c) in enumerate(rows):
-   x=25+i*20;col='#26a69a' if float(c)>=float(o) else '#ef5350';d.line((x,y(h),x,y(l)),fill=col,width=2);a,b=sorted((y(o),y(c)));d.rectangle((x-6,a,x+6,max(a+2,b)),fill=col)
-  d.text((16,325),time.strftime('%H:%M',time.gmtime(rows[0][0]+10800))+'                         '+time.strftime('%H:%M',time.gmtime(rows[-1][0]+10800))+' TR',font=sm,fill='#b0bec5')
+   x=25+i*19;cc=green if float(c)>=float(o) else red;d.line((x,y(h),x,y(l)),fill=cc,width=2);aa,bb=sorted((y(o),y(c)));d.rectangle((x-5,aa,x+5,max(aa+2,bb)),fill=cc)
+  if price is not None and lo<=price<=hi:
+   yy=y(price);d.line((15,yy,490,yy),fill=col,width=1)
+  d.text((15,337),time.strftime('%H:%M',time.gmtime(rows[0][0]+10800)),font=sm,fill='#b0bec5');d.text((420,337),time.strftime('%H:%M',time.gmtime(rows[-1][0]+10800)),font=sm,fill='#b0bec5')
  return im.tobytes()
+
+def fetch_data(pair,state,stop):
+ rows=[];price=None;previous=None;updated=0;hist=0
+ while not stop.is_set():
+  now=time.monotonic()
+  if now-hist>=60 or not rows:
+   hist=now
+   try:rows=candles(pair)
+   except Exception as e:print('history',pair,str(e),flush=True)
+  try:
+   r=requests.get('https://api.btcturk.com/api/v2/ticker',params={'pairSymbol':pair},timeout=5);r.raise_for_status()
+   data=r.json()['data']; item=next(x for x in data if str(x.get('pair','')).replace('_','').upper()==pair or str(x.get('pairNormalized','')).replace('_','').upper()==pair)
+   new=float(item['last'])
+   if new<=0:raise ValueError('invalid price')
+   if new!=price:previous=price
+   price=new;updated=time.time()
+   hour=int(updated)//3600*3600
+   if rows and int(rows[-1][0])==hour:
+    t,o,h,l,c=rows[-1];rows[-1]=(t,o,max(float(h),price),min(float(l),price),price)
+   elif rows and int(rows[-1][0])==hour-3600:rows=(rows+[(hour,rows[-1][4],max(float(rows[-1][4]),price),min(float(rows[-1][4]),price),price)])[-24:]
+  except Exception as e:print('ticker',pair,str(e),flush=True)
+  state['data']=(list(rows),price,previous,updated)
+  stop.wait(2)
+
 def run(pair,state):
  folder=root/pair;folder.mkdir(exist_ok=True)
  for f in folder.glob('*'):f.unlink()
- proc=subprocess.Popen(['ffmpeg','-loglevel','error','-f','rawvideo','-pixel_format','rgb24','-video_size','640x360','-framerate','2','-i','pipe:0','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p','-g','4','-sc_threshold','0','-f','hls','-hls_time','2','-hls_list_size','5','-hls_flags','delete_segments+omit_endlist+independent_segments',str(folder/'index.m3u8')],stdin=subprocess.PIPE)
- rows=[];price=None;last=0;hist=0;tick=0
+ stop=threading.Event();proc=None
  try:
-  while time.monotonic()-state['seen']<1800:
-   now=time.monotonic()
-   if now-hist>60 or not rows:
-    try:rows=candles(pair);hist=now
-    except Exception:hist=now
-   if now-tick>=3:
-    tick=now
-    try:
-     r=requests.get('https://api.btcturk.com/api/v2/ticker',params={'pairSymbol':pair},timeout=4);r.raise_for_status();price=float(r.json()['data'][0]['last']);last=now
-     hour=int(time.time())//3600*3600
-     if rows and int(rows[-1][0])==hour:
-      t,o,h,l,c=rows[-1];rows[-1]=(t,o,max(float(h),price),min(float(l),price),price)
-     elif rows and int(rows[-1][0])==hour-3600:rows=(rows+[(hour,price,price,price,price)])[-24:]
-    except Exception:pass
-   proc.stdin.write(frame(pair,rows,price,now-last>12 or not rows));time.sleep(.5)
- except (BrokenPipeError,OSError):pass
+  proc=subprocess.Popen(['ffmpeg','-loglevel','error','-f','rawvideo','-pixel_format','rgb24','-video_size','640x360','-framerate','2','-i','pipe:0','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p','-g','2','-sc_threshold','0','-f','hls','-hls_time','1','-hls_list_size','4','-hls_flags','delete_segments+omit_endlist+independent_segments+temp_file','-hls_start_number_source','epoch',str(folder/'index.m3u8')],stdin=subprocess.PIPE)
+  threading.Thread(target=fetch_data,args=(pair,state,stop),daemon=True).start()
+  deadline=time.monotonic()
+  while time.monotonic()-state['seen']<180:
+   rows,price,previous,updated=state.get('data',([],None,None,0))
+   proc.stdin.write(frame(pair,rows,price,previous,updated,time.time()-updated>12 or not rows))
+   deadline+=.5;time.sleep(max(0,deadline-time.monotonic()))
+ except Exception as e:print('stream',pair,str(e),flush=True)
  finally:
-  proc.stdin.close();proc.terminate();proc.wait();
+  stop.set()
+  if proc:
+   try:proc.stdin.close()
+   except OSError:pass
+   proc.terminate();proc.wait()
   with lock:workers.pop(pair,None)
 @app.get('/stream/<pair>/<name>')
 def stream(pair,name):
@@ -58,5 +91,5 @@ def stream(pair,name):
    if len(workers)>=3:abort(503)
    state={'seen':time.monotonic()};workers[pair]=state;threading.Thread(target=run,args=(pair,state),daemon=True).start()
   workers[pair]['seen']=time.monotonic()
- response=send_from_directory(root/pair,name,mimetype='application/vnd.apple.mpegurl' if name.endswith('m3u8') else 'video/mp2t');response.headers['Cache-Control']='no-store';return response
+ response=send_from_directory(root/pair,name,mimetype='application/vnd.apple.mpegurl' if name.endswith('m3u8') else 'video/mp2t');response.headers['Cache-Control']='no-store, no-cache, must-revalidate';return response
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','8080')),threaded=True)
