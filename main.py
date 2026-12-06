@@ -2,13 +2,15 @@ import os,time,threading,subprocess,re
 from pathlib import Path
 from flask import Flask,send_from_directory,abort
 import requests
+import json
+import websocket
 from PIL import Image,ImageDraw,ImageFont
 app=Flask(__name__)
 root=Path('/tmp/charts'); root.mkdir(exist_ok=True)
 workers={}; lock=threading.Lock()
-HTML='''<!doctype html><html lang="tr"><meta name="viewport" content="width=device-width, initial-scale=1"><meta charset="utf-8"><title>BTCTürk Live Chart</title><style>body{background:#101820;color:white;font:17px system-ui;margin:20px}select,button{padding:12px;margin:8px 0;font-size:17px}video{width:100%;max-width:700px}p{color:#aab8c4}</style><h2>BTCTürk • Canlı 1H V5</h2><select id="coin"></select><button onclick="start()">Grafiği aç</button><video id="v" controls playsinline></video><button onclick="pip()">Küçük pencere</button><p id="s">Coin seçin.</p><script>const v=document.querySelector('#v'),s=document.querySelector('#s'),c=document.querySelector('#coin');fetch('/pairs').then(r=>r.json()).then(a=>{for(const x of a)c.add(new Option(x,x));c.value=localStorage.getItem('chartCoin')||'BTCTRY';if(!c.value)c.value='BTCTRY'}).catch(()=>s.textContent='Pariteler alınamadı');let active='',hiddenAt=0,lastTick=Date.now(),busy=false,lastTime=0,lastMove=Date.now(),wanted=false,lastRecover=0;
+HTML='''<!doctype html><html lang="tr"><meta name="viewport" content="width=device-width, initial-scale=1"><meta charset="utf-8"><title>BTCTürk Live Chart</title><style>body{background:#101820;color:white;font:17px system-ui;margin:20px}select,button{padding:12px;margin:8px 0;font-size:17px}video{width:100%;max-width:700px}p{color:#aab8c4}</style><h2>BTCTürk • Canlı 1H V6</h2><select id="coin"></select><button onclick="start()">Grafiği aç</button><video id="v" controls playsinline></video><button onclick="pip()">Küçük pencere</button><p id="s">Coin seçin.</p><script>const v=document.querySelector('#v'),s=document.querySelector('#s'),c=document.querySelector('#coin');fetch('/pairs').then(r=>r.json()).then(a=>{for(const x of a)c.add(new Option(x,x));c.value=localStorage.getItem('chartCoin')||'BTCTRY';if(!c.value)c.value='BTCTRY'}).catch(()=>s.textContent='Pariteler alınamadı');let active='',hiddenAt=0,lastTick=Date.now(),busy=false,lastTime=0,lastMove=Date.now(),wanted=false,lastRecover=0;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-function liveEdge(){try{if(v.seekable.length){const end=v.seekable.end(v.seekable.length-1);if(end-v.currentTime>5)v.currentTime=Math.max(v.seekable.start(0),end-2)}}catch(e){}}
+function liveEdge(){try{if(v.seekable.length){const end=v.seekable.end(v.seekable.length-1);if(end-v.currentTime>2.5)v.currentTime=Math.max(v.seekable.start(0),end-1.2)}}catch(e){}}
 async function connect(pair,recover=false){if(busy||!pair)return;busy=true;active=pair;wanted=true;lastRecover=Date.now();s.textContent=recover?'Canlı bağlantı yenileniyor…':'Akış hazırlanıyor…';try{for(let i=0;i<20;i++){try{const url='/stream/'+pair+'/index.m3u8';const r=await fetch(url,{cache:'no-store'});if(r.ok){if(!recover||v.error||v.readyState<2||Date.now()-lastMove>8000){v.src=url+'?fresh='+Date.now();v.muted=false;v.load()}else liveEdge();try{await v.play()}catch(e){s.textContent='Devam etmek için oynat düğmesine basın.';return}lastMove=Date.now();lastTime=v.currentTime;liveEdge();s.textContent='Küçük pencere düğmesine basın.';return}}catch(e){}await sleep(1500)}s.textContent='Bağlantı bekleniyor; otomatik tekrar denenecek.'}finally{busy=false}}
 function start(){localStorage.setItem('chartCoin',c.value);connect(c.value)}
 function resume(force=false){if(!wanted||busy||Date.now()-lastRecover<4000)return;if(force===true){lastMove=0;connect(active,true);return}liveEdge();if(v.paused||v.error||v.readyState<2||Date.now()-lastMove>8000)connect(active,true);else v.play().catch(()=>{})}
@@ -52,27 +54,61 @@ def frame(pair,rows,price,previous,updated,stale):
  return im.tobytes()
 
 def fetch_data(pair,state,stop):
- rows=[];price=None;previous=None;updated=0;hist=0
+ rows=[]; price=None; previous=None; updated=0; hist=0; last_ws=0
+ guard=threading.Lock()
+ def accept(new,stamp=None):
+  nonlocal price,previous,updated,rows
+  if new<=0:return
+  with guard:
+   if new!=price:previous=price
+   price=new;updated=stamp or time.time();hour=int(updated)//3600*3600
+   if rows and int(rows[-1][0])==hour:
+    t,o,h,l,c=rows[-1];rows[-1]=(t,o,max(float(h),price),min(float(l),price),price)
+   elif rows and int(rows[-1][0])<hour:
+    rows=(rows+[(hour,price,price,price,price)])[-24:]
+   state['data']=(list(rows),price,previous,updated)
+ def socket_loop():
+  nonlocal last_ws
+  while not stop.is_set():
+   ws=None
+   try:
+    ws=websocket.create_connection('wss://ws-feed-pro.btcturk.com/',timeout=5)
+    ws.send(json.dumps([151,{'type':151,'channel':'trade','event':pair,'join':True}]))
+    while not stop.is_set():
+     msg=json.loads(ws.recv())
+     if not isinstance(msg,list) or len(msg)<2 or msg[0]!=422:continue
+     item=msg[1]
+     if not isinstance(item,dict):continue
+     if 'P' not in item:continue
+     new=float(item['P']);accept(new);last_ws=time.monotonic()
+   except Exception as e:print('websocket',pair,str(e),flush=True)
+   finally:
+    if ws:
+     try:ws.close()
+     except Exception:pass
+   stop.wait(2)
+ threading.Thread(target=socket_loop,daemon=True).start()
+ session=requests.Session()
  while not stop.is_set():
   now=time.monotonic()
   if now-hist>=60 or not rows:
    hist=now
-   try:rows=candles(pair)
+   try:
+    fresh=candles(pair)
+    with guard:
+     if rows and fresh and rows[-1][0]==fresh[-1][0]:
+      t,o,h,l,c=fresh[-1];old=rows[-1];fresh[-1]=(t,o,max(float(h),float(old[2])),min(float(l),float(old[3])),old[4])
+     rows=fresh
+     state['data']=(list(rows),price,previous,updated)
    except Exception as e:print('history',pair,str(e),flush=True)
-  try:
-   r=requests.get('https://api.btcturk.com/api/v2/ticker',params={'pairSymbol':pair},timeout=5);r.raise_for_status()
-   data=r.json()['data']; item=next(x for x in data if str(x.get('pair','')).replace('_','').upper()==pair or str(x.get('pairNormalized','')).replace('_','').upper()==pair)
-   new=float(item['last'])
-   if new<=0:raise ValueError('invalid price')
-   if new!=price:previous=price
-   price=new;updated=time.time()
-   hour=int(updated)//3600*3600
-   if rows and int(rows[-1][0])==hour:
-    t,o,h,l,c=rows[-1];rows[-1]=(t,o,max(float(h),price),min(float(l),price),price)
-   elif rows and int(rows[-1][0])==hour-3600:rows=(rows+[(hour,rows[-1][4],max(float(rows[-1][4]),price),min(float(rows[-1][4]),price),price)])[-24:]
-  except Exception as e:print('ticker',pair,str(e),flush=True)
-  state['data']=(list(rows),price,previous,updated)
-  stop.wait(2)
+  if now-last_ws>3:
+   try:
+    r=session.get('https://api.btcturk.com/api/v2/ticker',params={'pairSymbol':pair},timeout=3);r.raise_for_status()
+    item=next(x for x in r.json()['data'] if str(x.get('pair','')).replace('_','').upper()==pair or str(x.get('pairNormalized','')).replace('_','').upper()==pair)
+    if time.monotonic()-last_ws>3:accept(float(item['last']))
+   except Exception as e:print('ticker',pair,str(e),flush=True)
+  stop.wait(.5)
+ session.close()
 
 def run(pair,state):
  folder=root/pair;folder.mkdir(exist_ok=True)
@@ -81,13 +117,13 @@ def run(pair,state):
   except FileNotFoundError:pass
  stop=threading.Event();proc=None
  try:
-  proc=subprocess.Popen(['ffmpeg','-loglevel','error','-f','rawvideo','-pixel_format','rgb24','-video_size','640x360','-framerate','2','-i','pipe:0','-f','lavfi','-i','anullsrc=channel_layout=stereo:sample_rate=44100','-map','0:v:0','-map','1:a:0','-c:a','aac','-b:a','64k','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p','-g','2','-sc_threshold','0','-f','hls','-hls_time','1','-hls_list_size','4','-hls_flags','delete_segments+omit_endlist+independent_segments+temp_file','-hls_start_number_source','epoch',str(folder/'index.m3u8')],stdin=subprocess.PIPE)
+  proc=subprocess.Popen(['ffmpeg','-loglevel','error','-f','rawvideo','-pixel_format','rgb24','-video_size','640x360','-framerate','4','-i','pipe:0','-f','lavfi','-i','anullsrc=channel_layout=stereo:sample_rate=44100','-map','0:v:0','-map','1:a:0','-c:a','aac','-b:a','64k','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p','-g','4','-sc_threshold','0','-f','hls','-hls_time','1','-hls_list_size','4','-hls_flags','delete_segments+omit_endlist+independent_segments+temp_file','-hls_start_number_source','epoch',str(folder/'index.m3u8')],stdin=subprocess.PIPE)
   threading.Thread(target=fetch_data,args=(pair,state,stop),daemon=True).start()
   deadline=time.monotonic()
   while time.monotonic()-state['seen']<900:
    rows,price,previous,updated=state.get('data',([],None,None,0))
    proc.stdin.write(frame(pair,rows,price,previous,updated,time.time()-updated>12 or not rows))
-   deadline+=.5;time.sleep(max(0,deadline-time.monotonic()))
+   deadline+=.25;time.sleep(max(0,deadline-time.monotonic()))
  except Exception as e:print('stream',pair,str(e),flush=True)
  finally:
   stop.set()
