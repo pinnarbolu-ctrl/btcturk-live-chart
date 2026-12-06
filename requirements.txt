@@ -1,3 +1,4 @@
 Flask>=3,<4
 requests>=2,<3
 Pillow>=10,<13
+websocket-client>=1.8,<2
