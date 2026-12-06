@@ -6,7 +6,18 @@ from PIL import Image,ImageDraw,ImageFont
 app=Flask(__name__)
 root=Path('/tmp/charts'); root.mkdir(exist_ok=True)
 workers={}; lock=threading.Lock()
-HTML='''<!doctype html><html lang="tr"><meta name="viewport" content="width=device-width, initial-scale=1"><meta charset="utf-8"><title>BTCTürk Live Chart</title><style>body{background:#101820;color:white;font:17px system-ui;margin:20px}select,button{padding:12px;margin:8px 0;font-size:17px}video{width:100%;max-width:700px}p{color:#aab8c4}</style><h2>BTCTürk • Canlı 1H V3</h2><select id="coin"></select><button onclick="start()">Grafiği aç</button><video id="v" controls playsinline></video><button onclick="pip()">Küçük pencere</button><p id="s">Coin seçin.</p><script>const v=document.querySelector('#v'),s=document.querySelector('#s'),c=document.querySelector('#coin');fetch('/pairs').then(r=>r.json()).then(a=>{for(const x of a)c.add(new Option(x,x));c.value='BTCTRY'}).catch(()=>s.textContent='Pariteler alınamadı');async function start(){s.textContent='Akış hazırlanıyor…';const p=c.value;for(let i=0;i<30;i++){try{let r=await fetch('/stream/'+p+'/index.m3u8',{cache:'no-store'});if(r.ok){v.src=r.url;v.muted=false;await v.play();s.textContent='Küçük pencere düğmesine basın.';return}}catch(e){}await new Promise(r=>setTimeout(r,2000))}s.textContent='Akış açılamadı. Tekrar deneyin.'}async function pip(){try{if(v.webkitSupportsPresentationMode&&v.webkitSupportsPresentationMode('picture-in-picture'))v.webkitSetPresentationMode('picture-in-picture');else if(v.requestPictureInPicture)await v.requestPictureInPicture();else throw Error()}catch(e){s.textContent='PiP desteklenmedi; video kontrollerinden deneyin.'}}</script></html>'''
+HTML='''<!doctype html><html lang="tr"><meta name="viewport" content="width=device-width, initial-scale=1"><meta charset="utf-8"><title>BTCTürk Live Chart</title><style>body{background:#101820;color:white;font:17px system-ui;margin:20px}select,button{padding:12px;margin:8px 0;font-size:17px}video{width:100%;max-width:700px}p{color:#aab8c4}</style><h2>BTCTürk • Canlı 1H V4</h2><select id="coin"></select><button onclick="start()">Grafiği aç</button><video id="v" controls playsinline></video><button onclick="pip()">Küçük pencere</button><p id="s">Coin seçin.</p><script>const v=document.querySelector('#v'),s=document.querySelector('#s'),c=document.querySelector('#coin');fetch('/pairs').then(r=>r.json()).then(a=>{for(const x of a)c.add(new Option(x,x));c.value='BTCTRY'}).catch(()=>s.textContent='Pariteler alınamadı');let active='',busy=false,lastTime=0,lastMove=Date.now(),wanted=false,lastRecover=0;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function liveEdge(){try{if(v.seekable.length){const end=v.seekable.end(v.seekable.length-1);if(end-v.currentTime>5)v.currentTime=Math.max(v.seekable.start(0),end-2)}}catch(e){}}
+async function connect(pair,recover=false){if(busy||!pair)return;busy=true;active=pair;wanted=true;lastRecover=Date.now();s.textContent=recover?'Canlı bağlantı yenileniyor…':'Akış hazırlanıyor…';try{for(let i=0;i<20;i++){try{const url='/stream/'+pair+'/index.m3u8';const r=await fetch(url,{cache:'no-store'});if(r.ok){if(!recover||v.error||v.readyState<2||Date.now()-lastMove>8000){v.src=url+'?fresh='+Date.now();v.muted=false;v.load()}else liveEdge();try{await v.play()}catch(e){s.textContent='Devam etmek için oynat düğmesine basın.';return}lastMove=Date.now();lastTime=v.currentTime;liveEdge();s.textContent='Küçük pencere düğmesine basın.';return}}catch(e){}await sleep(1500)}s.textContent='Bağlantı bekleniyor; otomatik tekrar denenecek.'}finally{busy=false}}
+function start(){connect(c.value)}
+function resume(){if(!wanted||busy||Date.now()-lastRecover<4000)return;liveEdge();if(v.paused||v.error||v.readyState<2||Date.now()-lastMove>8000)connect(active,true);else v.play().catch(()=>{})}
+v.addEventListener('timeupdate',()=>{if(v.currentTime!==lastTime){lastTime=v.currentTime;lastMove=Date.now()}});
+for(const event of ['pageshow','focus','online'])window.addEventListener(event,resume);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)resume()});
+for(const event of ['stalled','waiting','error','ended'])v.addEventListener(event,()=>{setTimeout(resume,4500)});
+setInterval(()=>{if(wanted&&!document.hidden)resume()},4000);
+async function pip(){try{if(v.webkitSupportsPresentationMode&&v.webkitSupportsPresentationMode('picture-in-picture'))v.webkitSetPresentationMode('picture-in-picture');else if(v.requestPictureInPicture)await v.requestPictureInPicture();else throw Error()}catch(e){s.textContent='PiP desteklenmedi; video kontrollerinden deneyin.'}}</script></html>'''
 @app.get('/')
 def index():return HTML
 @app.get('/pairs')
@@ -65,13 +76,15 @@ def fetch_data(pair,state,stop):
 
 def run(pair,state):
  folder=root/pair;folder.mkdir(exist_ok=True)
- for f in folder.glob('*'):f.unlink()
+ for f in folder.glob('*'):
+  try:f.unlink()
+  except FileNotFoundError:pass
  stop=threading.Event();proc=None
  try:
   proc=subprocess.Popen(['ffmpeg','-loglevel','error','-f','rawvideo','-pixel_format','rgb24','-video_size','640x360','-framerate','2','-i','pipe:0','-f','lavfi','-i','anullsrc=channel_layout=stereo:sample_rate=44100','-map','0:v:0','-map','1:a:0','-c:a','aac','-b:a','64k','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-pix_fmt','yuv420p','-g','2','-sc_threshold','0','-f','hls','-hls_time','1','-hls_list_size','4','-hls_flags','delete_segments+omit_endlist+independent_segments+temp_file','-hls_start_number_source','epoch',str(folder/'index.m3u8')],stdin=subprocess.PIPE)
   threading.Thread(target=fetch_data,args=(pair,state,stop),daemon=True).start()
   deadline=time.monotonic()
-  while time.monotonic()-state['seen']<180:
+  while time.monotonic()-state['seen']<900:
    rows,price,previous,updated=state.get('data',([],None,None,0))
    proc.stdin.write(frame(pair,rows,price,previous,updated,time.time()-updated>12 or not rows))
    deadline+=.5;time.sleep(max(0,deadline-time.monotonic()))
@@ -89,6 +102,8 @@ def stream(pair,name):
  with lock:
   if pair not in workers:
    if len(workers)>=3:abort(503)
+   old=root/pair/'index.m3u8'
+   if old.exists():old.unlink()
    state={'seen':time.monotonic()};workers[pair]=state;threading.Thread(target=run,args=(pair,state),daemon=True).start()
   workers[pair]['seen']=time.monotonic()
  response=send_from_directory(root/pair,name,mimetype='application/vnd.apple.mpegurl' if name.endswith('m3u8') else 'video/mp2t');response.headers['Cache-Control']='no-store, no-cache, must-revalidate';return response
